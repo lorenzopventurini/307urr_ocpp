@@ -61,3 +61,105 @@ def test_names_redacted_only_in_ci(monkeypatch):
     assert cli._redact("Jane Smith") == "(redacted)"
     monkeypatch.setattr(cli, "IN_CI", False)
     assert cli._redact("Jane Smith") == "Jane Smith"
+
+
+# ------------------------------------------------------------------ several chargers
+
+from ocpp_garage.households import Household, SiteConfig  # noqa: E402
+
+
+def _household(serial, start):
+    return Household(serial, "Bay", "Tenant " + serial, "Addr", f"{serial}@example.com", start)
+
+
+def _site(*households):
+    return SiteConfig("Mgmt", "Addr", {h.charger_serial: h for h in households})
+
+
+BAY10 = _household("ECL28GR3", date(2026, 6, 1))
+BAY13 = _household("ECK4ZKG4", date(2026, 12, 12))
+
+
+def test_every_configured_charger_is_billed():
+    selected = cli.select_households(_site(BAY10, BAY13), None, 2026, 12)
+    assert [h.charger_serial for h in selected] == ["ECL28GR3", "ECK4ZKG4"]
+
+
+def test_household_starting_after_the_month_is_skipped():
+    selected = cli.select_households(_site(BAY10, BAY13), None, 2026, 11)
+    assert [h.charger_serial for h in selected] == ["ECL28GR3"]
+
+
+def test_single_charger_can_be_chosen():
+    selected = cli.select_households(_site(BAY10, BAY13), "ECK4ZKG4", 2026, 12)
+    assert [h.charger_serial for h in selected] == ["ECK4ZKG4"]
+    with pytest.raises(StatementError, match="not found"):
+        cli.select_households(_site(BAY10), "NOPE1234", 2026, 12)
+
+
+class _FakeAccount:
+    """The Easee account: a site with chargers, and each charger's monthly kWh."""
+
+    usage: dict[str, float] = {}
+
+    def __init__(self, *a, **k):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get_sites(self):
+        return [{"id": 1}]
+
+    def get_site(self, site_id):
+        return {"circuits": [{"chargers": [{"id": s} for s in self.usage]}]}
+
+    def get_charger_usage_month(self, serial, year, month):
+        return [{"from": "x", "totalEnergy": self.usage[serial]}]
+
+
+@pytest.fixture
+def account(monkeypatch):
+    import ocpp_garage.adapters.easee.client as client_module
+    monkeypatch.setattr(client_module, "EaseeClient", _FakeAccount)
+    return _FakeAccount
+
+
+SETTINGS = SimpleNamespace(easee_username="u", easee_password="p")
+
+
+def test_unconfigured_charger_with_usage_stops_everything(account):
+    account.usage = {"ECL28GR3": 300.0, "ECK4ZKG4": 12.5}
+    with pytest.raises(StatementError, match=r"(?s)ECK4ZKG4 \(12.500 kWh\).*Nothing was sent"):
+        cli.check_all_chargers_configured(SETTINGS, _site(BAY10), 2026, 12)
+
+
+def test_unconfigured_charger_without_usage_is_only_noted(account, capsys):
+    account.usage = {"ECL28GR3": 300.0, "ECK4ZKG4": 0.0}
+    cli.check_all_chargers_configured(SETTINGS, _site(BAY10), 2026, 12)
+    assert "ECK4ZKG4 is not in households.toml" in capsys.readouterr().out
+
+
+def test_one_failing_charger_does_not_stop_the_others(monkeypatch, tmp_path, capsys):
+    site = _site(BAY10, BAY13)
+    monkeypatch.setattr(cli, "app_dir", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_bootstrap_env", lambda base: None)
+    monkeypatch.setattr(cli, "_load_settings", lambda: SimpleNamespace())
+    monkeypatch.setattr(cli, "load_site", lambda base: site)
+    monkeypatch.setattr(cli, "check_all_chargers_configured", lambda *a: None)
+
+    billed = []
+
+    def fake_generate(year, month, base, settings, site, household):
+        if household.charger_serial == "ECL28GR3":
+            raise StatementError("Easee returned an error")
+        billed.append(household.charger_serial)
+
+    monkeypatch.setattr(cli, "generate", fake_generate)
+
+    assert cli.main(["2026-12"]) == 1
+    assert billed == ["ECK4ZKG4"]
+    assert "FAILED for charger(s): ECL28GR3" in capsys.readouterr().err

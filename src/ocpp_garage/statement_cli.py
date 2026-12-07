@@ -177,7 +177,7 @@ class Statement:
     path: Path
 
 
-def load_household(base: Path, settings) -> tuple["SiteConfig", "Household"]:
+def load_site(base: Path) -> "SiteConfig":
     from ocpp_garage.households import load as load_households
 
     households_path = base / "households.toml"
@@ -186,11 +186,80 @@ def load_household(base: Path, settings) -> tuple["SiteConfig", "Household"]:
             f"Configuration file not found:\n  {households_path}\n\n"
             "Place households.toml in the same folder as this program."
         )
-    site = load_households(households_path)
+    return load_households(households_path)
+
+
+def select_households(site, only: str | None, year: int, month: int) -> list["Household"]:
+    """
+    Every charger in households.toml, or just `only`, leaving out any whose
+    household starts after this month (nothing of theirs to bill yet).
+    """
+    import calendar
+
+    if only:
+        try:
+            households = [site.get_household(only)]
+        except ValueError as exc:
+            raise StatementError(str(exc))
+    else:
+        households = list(site.chargers.values())
+    if not households:
+        raise StatementError("households.toml lists no chargers.")
+
+    month_end = date(year, month, calendar.monthrange(year, month)[1])
+    selected = []
+    for household in households:
+        if household.assigned_from > month_end:
+            print(
+                f"Skipping charger {household.charger_serial}: its household starts "
+                f"{household.assigned_from}, after {period_label(year, month)}."
+            )
+        else:
+            selected.append(household)
+    if not selected:
+        raise StatementError(f"No charger has a household in {period_label(year, month)}.")
+    return selected
+
+
+def check_all_chargers_configured(settings, site, year: int, month: int) -> None:
+    """
+    Refuse to bill if any charger on the Easee account had usage this month but
+    is missing from households.toml: that energy would otherwise go unbilled
+    without anyone noticing. Runs before anything is sent, so fixing the config
+    and running again sends nothing twice.
+    """
+    from ocpp_garage.adapters.easee.client import EaseeApiError, EaseeAuthError, EaseeClient
+
     try:
-        return site, site.get_household(settings.easee_charger_serial)
-    except ValueError as exc:
-        raise StatementError(str(exc))
+        with EaseeClient(settings.easee_username, settings.easee_password) as client:
+            on_account = {
+                charger["id"]
+                for listed in client.get_sites()
+                for circuit in client.get_site(listed["id"]).get("circuits", [])
+                for charger in circuit.get("chargers", [])
+            }
+            unbilled = []
+            for serial in sorted(on_account - set(site.chargers)):
+                kwh = sum(
+                    float(b.get("totalEnergy", 0.0))
+                    for b in client.get_charger_usage_month(serial, year, month)
+                )
+                if kwh > 0:
+                    unbilled.append(f"{serial} ({kwh:.3f} kWh)")
+                else:
+                    print(f"Note: charger {serial} is not in households.toml "
+                          f"(no usage in {period_label(year, month)}, so nothing is lost).")
+    except EaseeAuthError:
+        raise StatementError("Easee rejected the login. Check EASEE_USERNAME and EASEE_PASSWORD.")
+    except (EaseeApiError, OSError) as exc:
+        raise StatementError(f"Could not list the chargers on the Easee account: {exc}")
+
+    if unbilled:
+        raise StatementError(
+            f"These chargers had usage in {period_label(year, month)} but are not in "
+            f"households.toml, so it would go unbilled: {', '.join(unbilled)}.\n"
+            "Add a [chargers.<serial>] block for each, then run again. Nothing was sent."
+        )
 
 
 def generate(year: int, month: int, base: Path, settings, site, household) -> Statement:
@@ -200,7 +269,7 @@ def generate(year: int, month: int, base: Path, settings, site, household) -> St
     from ocpp_garage.billing.pdf import generate_pdf
     from ocpp_garage.tariff.flat import FlatRateTariffProvider
 
-    serial = settings.easee_charger_serial
+    serial = household.charger_serial
     tariff = FlatRateTariffProvider(
         pence_per_kwh=settings.tariff_flat_price_pence,
         interval_minutes=settings.tariff_interval_minutes,
@@ -221,6 +290,8 @@ def generate(year: int, month: int, base: Path, settings, site, household) -> St
                 month=month,
                 landlord_name=site.landlord_name,
                 landlord_address=site.landlord_address,
+                billable_from=household.assigned_from,
+                timezone_name=settings.billing_timezone,
             )
     except EaseeAuthError:
         raise StatementError(
@@ -234,6 +305,11 @@ def generate(year: int, month: int, base: Path, settings, site, household) -> St
     print(f"  Total energy : {bill.total_kwh:.3f} kWh")
     print(f"  Total cost   : GBP {bill.total_cost_pounds:.2f}")
     print(f"  Line items   : {len(bill.lines)} hours with consumption")
+    if bill.starts_mid_month:
+        print(f"  Billed from  : {household.assigned_from} (household start date)")
+    if bill.excluded_kwh > 0:
+        print(f"  Not billed   : {bill.excluded_kwh:.3f} kWh used before "
+              f"{household.assigned_from}, when this household started")
 
     if not bill.lines:
         print("\n  Note: no charging was recorded in this period.")
@@ -333,7 +409,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--email", action="store_true",
-        help="email the statement to the tenant, copying the management company",
+        help="email each statement to its tenant, and a copy to the management company",
+    )
+    parser.add_argument(
+        "--charger", metavar="SERIAL",
+        help="bill only this charger (default: every charger in households.toml)",
     )
     return parser.parse_args(argv)
 
@@ -368,16 +448,34 @@ def main(argv: list[str] | None = None) -> int:
     print(" EV Charging Statement Generator")
     print("=" * 62)
 
+    failed: list[str] = []
     try:
         _bootstrap_env(base)
         settings = _load_settings()
-        site, household = load_household(base, settings)
-        deliveries = prepare_email(settings, site, household) if args.email else None
+        site = load_site(base)
         year, month = _resolve_period(args)
+        households = select_households(site, args.charger, year, month)
 
-        statement = generate(year, month, base, settings, site, household)
-        if deliveries is not None:
-            email_statement(statement, deliveries, settings, site, household)
+        # Everything that can be checked is checked before the first email goes.
+        if not args.charger:
+            check_all_chargers_configured(settings, site, year, month)
+        deliveries = (
+            {h.charger_serial: prepare_email(settings, site, h) for h in households}
+            if args.email else {}
+        )
+
+        # One charger's failure must not stop the other households' statements.
+        for household in households:
+            try:
+                statement = generate(year, month, base, settings, site, household)
+                if args.email:
+                    email_statement(
+                        statement, deliveries[household.charger_serial],
+                        settings, site, household,
+                    )
+            except StatementError as exc:
+                print(f"\nERROR for charger {household.charger_serial}: {exc}", file=sys.stderr)
+                failed.append(household.charger_serial)
     except StatementError as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)
         _pause()
@@ -385,6 +483,15 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nCancelled.")
         return 130
+
+    if failed:
+        print(
+            f"\nFAILED for charger(s): {', '.join(failed)}. The others completed. "
+            f"Fix the cause, then run again with --charger for each failed one.",
+            file=sys.stderr,
+        )
+        _pause()
+        return 1
 
     _pause()
     return 0

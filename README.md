@@ -43,8 +43,15 @@ uv run python scripts/generate_statement.py 2026-07    # or name it directly
 uv run python scripts/generate_statement.py 2026 7
 ```
 
-Writes `statements/<charger>_<YYYY>_<MM>.pdf`. With no argument it offers the
-current month, or the previous one during the first days of a new month.
+Writes `statements/<charger>_<YYYY>_<MM>.pdf`, one per charger in
+`households.toml`; `--charger SERIAL` limits it to one. With no argument it
+offers the current month, or the previous one during the first days of a new
+month.
+
+Each household is billed from its `assigned_from` date (midnight UK time), so
+usage before a tenant started, such as installer tests, isn't charged to them.
+Before billing, the run checks every charger on the Easee account: one with
+usage that isn't in `households.toml` stops the run before anything is sent.
 
 Add `--email` to email it to the tenant (`tenant_email` in `households.toml`)
 and, as a separate email worded as a copy, to the management company
@@ -110,8 +117,10 @@ copy (two separate emails) when `LIVE` is `true`, and send both to the test
 address otherwise. Manual runs have a *delivery*
 option: `test` (the default) or `production`. Manual runs also take several
 months at once (`2026-07, 2026-08`) for catching up after an outage; the list
-is checked before anything is sent. The private repo's README covers outages,
-backlogs and avoiding duplicate sends.
+is checked before anything is sent. A *charger* option sends for one charger
+only, so one household's statement can be resent without resending everyone's.
+The private repo's README covers outages, backlogs, adding a household and
+avoiding duplicate sends.
 
 If a run fails, GitHub emails the repository owner. Each run also keeps a copy
 of the PDFs as a downloadable artifact for 90 days. Re-running a workflow sends

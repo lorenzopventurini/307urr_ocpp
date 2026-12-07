@@ -164,7 +164,8 @@ class EaseeClient:
 
     def get_charger_usage(self, serial: str, from_: str, to: str) -> list[dict]:
         """
-        Hourly energy usage for a charger. from_/to are ISO 8601 date strings.
+        Hourly energy usage for a charger. from_/to are ISO 8601 date strings,
+        and `to` is EXCLUSIVE: 2026-07-01 to 2026-07-07 returns 1-6 July.
         Easee limits this to ~7 days (168 hourly buckets) per request.
         For longer periods use get_charger_usage_month().
         """
@@ -174,29 +175,33 @@ class EaseeClient:
 
     def get_charger_usage_month(self, serial: str, year: int, month: int) -> list[dict]:
         """
-        Fetch all hourly usage for a calendar month, splitting into weekly
-        chunks to stay within Easee's 7-day limit per request.
+        Fetch all hourly usage for a calendar month (UTC days), splitting into
+        weekly chunks to stay within Easee's 7-day limit per request.
         Returns a flat list of hourly buckets sorted by `from`.
+
+        Easee's end date is exclusive, so each chunk ends on the day the next
+        one starts. (An inclusive reading here once dropped the last day of
+        every chunk: roughly five days a month went unbilled.) Buckets are then
+        kept only if they fall inside the month, once each, as a safeguard
+        against any overlap at the edges.
         """
-        import calendar
         from datetime import date, timedelta
 
         first = date(year, month, 1)
-        last = date(year, month, calendar.monthrange(year, month)[1])
+        next_month = date(year + month // 12, month % 12 + 1, 1)
 
-        buckets: list[dict] = []
+        buckets: dict[str, dict] = {}
         chunk_start = first
-        while chunk_start <= last:
-            chunk_end = min(chunk_start + timedelta(days=6), last)
-            chunk = self.get_charger_usage(
-                serial,
-                chunk_start.isoformat(),
-                chunk_end.isoformat(),
-            )
-            buckets.extend(chunk)
-            chunk_start = chunk_end + timedelta(days=1)
+        while chunk_start < next_month:
+            chunk_end = min(chunk_start + timedelta(days=7), next_month)  # exclusive
+            for bucket in self.get_charger_usage(
+                serial, chunk_start.isoformat(), chunk_end.isoformat()
+            ):
+                if first.isoformat() <= bucket["from"][:10] < next_month.isoformat():
+                    buckets[bucket["from"]] = bucket
+            chunk_start = chunk_end
 
-        return sorted(buckets, key=lambda b: b["from"])
+        return sorted(buckets.values(), key=lambda b: b["from"])
 
     def set_dynamic_charger_current(
         self,

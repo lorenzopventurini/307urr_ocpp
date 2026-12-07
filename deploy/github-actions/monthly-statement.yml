@@ -38,6 +38,12 @@ on:
           - test
           - production
         default: test
+      charger:
+        description: >-
+          Bill only this charger serial, e.g. ECK4ZKG4, to resend one household's
+          statement without resending everyone's. Blank = every charger.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -90,6 +96,7 @@ jobs:
           # Manual-run inputs go through env vars, never straight into the
           # script, so they cannot inject shell commands.
           PERIOD: ${{ inputs.period }}
+          CHARGER: ${{ inputs.charger }}
           DELIVERY: ${{ github.event_name == 'schedule' && (vars.LIVE == 'true' && 'production' || 'test') || inputs.delivery }}
           TEST_RECIPIENT: ${{ vars.STATEMENT_TEST_RECIPIENT }}
           EASEE_USERNAME: ${{ secrets.EASEE_USERNAME }}
@@ -129,8 +136,18 @@ jobs:
               ;;
           esac
 
+          only=()
+          if [ -n "$CHARGER" ]; then
+            case "$CHARGER" in
+              *[!A-Za-z0-9]*) echo "::error::'$CHARGER' is not a charger serial. Nothing was sent."
+                              exit 1 ;;
+            esac
+            only=(--charger "$CHARGER")
+            echo "Charger: $CHARGER only"
+          fi
+
           if [ -z "$PERIOD" ]; then
-            python scripts/generate_statement.py --previous-month --email
+            python scripts/generate_statement.py --previous-month --email "${only[@]}"
             exit $?
           fi
 
@@ -151,11 +168,11 @@ jobs:
           failed=""
           for month in $months; do
             echo "::group::Statement for $month"
-            python scripts/generate_statement.py "$month" --email || failed="$failed $month"
+            python scripts/generate_statement.py "$month" --email "${only[@]}" || failed="$failed $month"
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then
-            echo "::error::Statements FAILED for:$failed (the others were sent)."
+            echo "::error::Statements FAILED for:$failed (the others were sent; the log names any failed charger)."
             exit 1
           fi
 
