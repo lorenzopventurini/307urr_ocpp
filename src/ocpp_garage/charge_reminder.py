@@ -252,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         _load_settings,
         _redact,
         app_dir,
-        load_household,
+        load_site,
     )
 
     args = _parse_args(sys.argv[1:] if argv is None else argv)
@@ -263,7 +263,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _bootstrap_env(base)
         settings = _load_settings()
-        site, household = load_household(base, settings)
+        # Reminders cover the one charger in EASEE_CHARGER_SERIAL (Bay 10) only.
+        site = load_site(base)
+        try:
+            household = site.get_household(settings.easee_charger_serial)
+        except ValueError as exc:
+            raise StatementError(str(exc))
         to, intended, test_mode = _recipients(settings, household) if args.email else ([], [], False)
 
         from ocpp_garage.adapters.easee.adapter import EaseeAdapter

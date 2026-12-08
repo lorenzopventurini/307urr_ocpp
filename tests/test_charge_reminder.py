@@ -188,6 +188,51 @@ def test_reminder_test_mode():
     assert "would be sent to:\n  tenant@example.com" in msg.get_content()
 
 
+def test_main_runs_end_to_end_for_bay_10_only(monkeypatch, tmp_path, capsys):
+    """
+    Drives main() through its real start-up (statement_cli imports, households.toml
+    loading) with only Easee and the settings faked, so a change to the shared
+    statement code that breaks the reminder fails here, not in the scheduled run.
+    """
+    from types import SimpleNamespace
+
+    import ocpp_garage.adapters.easee.adapter as adapter_module
+    import ocpp_garage.adapters.easee.client as client_module
+    from ocpp_garage import charge_reminder, statement_cli
+
+    (tmp_path / "households.toml").write_text(
+        '[site]\nlandlord_name = "Mgmt"\nlandlord_address = "Addr"\n'
+        '[chargers.ECL28GR3]\nbay = "Bay 10"\ntenant_name = "A"\ntenant_address = "x"\n'
+        'tenant_email = "a@example.com"\nassigned_from = "2026-06-01"\n'
+        '[chargers.ECK4ZKG4]\nbay = "Bay 13"\ntenant_name = "B"\ntenant_address = "y"\n'
+        'tenant_email = "b@example.com"\nassigned_from = "2026-12-01"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(statement_cli, "app_dir", lambda: tmp_path)
+    monkeypatch.setattr(statement_cli, "_bootstrap_env", lambda base: None)
+    monkeypatch.setattr(statement_cli, "_load_settings", lambda: SimpleNamespace(
+        easee_charger_serial="ECL28GR3", easee_username="u", easee_password="p"))
+
+    asked = []
+
+    class FakeClient:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+
+    class FakeAdapter:
+        def __init__(self, client, serials): asked.extend(serials)
+        def get_charger_state(self, serial): return _state(ChargerStatus.AVAILABLE)
+        def get_connected_session(self, serial): return None
+
+    monkeypatch.setattr(client_module, "EaseeClient", FakeClient)
+    monkeypatch.setattr(adapter_module, "EaseeAdapter", FakeAdapter)
+
+    assert charge_reminder.main(["--state", str(tmp_path / "state.json")]) == 0
+    assert asked == ["ECL28GR3"]                       # Bay 13 is never checked
+    assert "Charger ECL28GR3 (Bay 10)" in capsys.readouterr().out
+
+
 def test_reminder_names_the_day_when_not_today():
     body = _reminder(now=datetime(2026, 7, 4, 14, 0, tzinfo=timezone.utc)).get_content()
     assert "since 13:05 yesterday" in body
